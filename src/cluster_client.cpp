@@ -6,6 +6,9 @@
 
 #include <chrono>
 #include <atomic>
+#include <cstdlib>
+#include <cmath>
+
 #include <cstdio>
 #include <functional>
 #include <iostream>
@@ -395,6 +398,22 @@ class ClusterClient::Impl {
         stats_.messages_sent++;
         return message_id;
     }
+
+    bool send_raw_message(const std::uint8_t* data, std::size_t len) {
+        if (!data || len == 0 || !session_manager_) {
+            return false;
+        }
+        std::vector<std::uint8_t> message(data, data + len);
+        return session_manager_->send_raw_message(message);
+    }
+    bool send_combined_message(const std::uint8_t* data, std::size_t len) {
+        if (!data || len == 0 || !session_manager_) {
+            return false;
+        }
+        std::vector<std::uint8_t> message(data, data + len);
+        return session_manager_->send_combined_message(message);
+    }
+
 
     std::string publish_message_to_topic(const std::string& message_type, const std::string& payload,
         const std::string& headers, const std::string& topic) {
@@ -895,18 +914,25 @@ class ClusterClient::Impl {
             DEBUG_LOG("Starting async commit offset send for topic: ", topic, " messageID: ", message_id);
         }
         
-        std::thread([this, topic, message_identifier, message_id, timestamp_nanos, sequence_number]() {
-            try {
-                CommitOffset offset(topic, message_identifier, message_id, timestamp_nanos, sequence_number);
-                if (!send_commit_offset(topic, offset)) {
-                    DEBUG_LOG("Failed to send commit offset to server for topic: ", topic);
-                } else {
-                    DEBUG_LOG("Sent commit offset to server for topic: ", topic, " messageID: ", message_id);
-                }
-            } catch (const std::exception& e) {
-                DEBUG_LOG("Error sending commit offset: ", e.what());
-            }
-        }).detach();
+        reap_completed_commit_tasks();
+        auto task = std::async(std::launch::async,
+                               [this, topic, message_identifier, message_id, timestamp_nanos,
+                                sequence_number]() {
+                                   try {
+                                       CommitOffset offset(topic, message_identifier, message_id,
+                                                           timestamp_nanos, sequence_number);
+                                       if (!send_commit_offset(topic, offset)) {
+                                           DEBUG_LOG("Failed to send commit offset to server for topic: ", topic);
+                                       } else {
+                                           DEBUG_LOG("Sent commit offset to server for topic: ", topic,
+                                                     " messageID: ", message_id);
+                                       }
+                                   } catch (const std::exception& e) {
+                                       DEBUG_LOG("Error sending commit offset: ", e.what());
+                                   }
+                               });
+        std::lock_guard<std::mutex> lock(commit_tasks_mutex_);
+        commit_tasks_.push_back(std::move(task));
     }
 
     // Resume subscribed topics from last commit
@@ -1018,6 +1044,26 @@ class ClusterClient::Impl {
     }
 
    private:
+    void reap_completed_commit_tasks() {
+        std::lock_guard<std::mutex> lock(commit_tasks_mutex_);
+        for (auto it = commit_tasks_.begin(); it != commit_tasks_.end();) {
+            if (it->wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                it->get();
+                it = commit_tasks_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void wait_for_commit_tasks() {
+        std::lock_guard<std::mutex> lock(commit_tasks_mutex_);
+        for (auto& task : commit_tasks_) {
+            task.wait();
+        }
+        commit_tasks_.clear();
+    }
+
     ClusterClientConfig config_;
     std::unique_ptr<SessionManager> session_manager_;
     std::shared_ptr<Logger> logger_;
@@ -1044,6 +1090,8 @@ class ClusterClient::Impl {
     std::atomic<bool> polling_active_{false};
     std::thread polling_thread_;
     std::thread auto_reconnect_thread_;
+    std::vector<std::future<void>> commit_tasks_;
+    std::mutex commit_tasks_mutex_;
 
     std::unique_ptr<LocalFragmentReassembler> egress_reassembler_;
     
@@ -1412,9 +1460,10 @@ class ClusterClient::Impl {
             return;
         }
 
-        if (auto_reconnect_thread_.joinable()) {
-            auto_reconnect_thread_.join();
-        }
+            if (auto_reconnect_thread_.joinable()) {
+                auto_reconnect_thread_.join();
+            }
+            wait_for_commit_tasks();
 
         auto_reconnect_thread_ = std::thread([this, reason]() {
             // Ensure previous polling loop is stopped
@@ -1857,9 +1906,11 @@ std::string ClusterClient::publish_topic(std::string_view topic, std::string_vie
     const int encodedLen = 8 + msg.encodedLength();
     buf.resize(encodedLen);
 
-    if (offer_ingress(buf.data(), buf.size())) {
-        remember_outgoing(uuid, ts);
+    if (!pImpl_->send_combined_message(buf.data(), buf.size())) {
+        throw ClusterClientException("Failed to publish topic message");
     }
+
+    remember_outgoing(uuid, ts);
     return uuid;
 }
 
@@ -1941,21 +1992,18 @@ void ClusterClient::on_ack_default(const AckInfo& ack) {
 }
 
 bool ClusterClient::offer_ingress(const std::uint8_t* data, std::size_t len) {
-    // This is a placeholder implementation
-    // In a real implementation, this would use the session manager to offer the message
-    (void)data;  // Suppress unused parameter warning
-    (void)len;   // Suppress unused parameter warning
     if (!pImpl_) {
         return false;
     }
 
-    pImpl_->check_driver_health();
-    if (pImpl_->is_connected()) {
-        // Use the session manager to publish the message
-        // For now, return true as a placeholder
-        return true;
+    try {
+        pImpl_->check_driver_health();
+        return pImpl_->send_raw_message(data, len);
+    } catch (const std::exception& e) {
+        auto logger = LoggerFactory::instance().getLogger("cluster_client");
+        logger->error("Failed to offer ingress message: {}", e.what());
+        return false;
     }
-    return false;
 }
 
 // Static factory methods
@@ -2020,7 +2068,7 @@ Order ClusterClient::create_sample_market_order(const std::string& base_token,
 std::string ClusterClient::create_order_message(const std::string& base_token,
                                                 const std::string& quote_token,
                                                 const std::string& side, double quantity,
-                                                double /* limit_price */) {
+                                                double limit_price) {
     // Generate unique identifiers
     std::string uuid = OrderUtils::generate_uuid();
     std::string client_order_id = uuid;
@@ -2045,27 +2093,16 @@ std::string ClusterClient::create_order_message(const std::string& base_token,
     Json::Value headers;
     headers["origin"] = "fix";
     headers["origin_name"] = "FIX_GATEWAY";
-    headers["origin_id"] = "SEKAR_AERON01_TX";
-    headers["connection_uuid"] = "130032";
-    headers["customer_id"] = "75";
-    headers["ip_address"] = "10.37.62.251";
     headers["create_ts"] = create_ts;
-    headers["auth_token"] =
-        "Bearer "
-        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9."
-        "eyJhayI6IjZTYXZHSFJkMzJCVWdXZ05NdEdBQnBZV05aaFFkMUxQZ1dsbE1oOHh4RXdqUjNOMTFvaWNMcXY2STltVk"
-        "ZvcUYiLCJhdWQiOiJTRUtBUl9BRVJPTjAxX1RYIiwiZXhwIjoxNzU4NzgxMzI5LCJpYXQiOjE3NTg2MDg1MjksInNj"
-        "b3BlIjoid3JpdGU6dHJhZGUgY3J1ZDpzZXNzaW9uIn0.X9h-"
-        "jz1NeoKJLCFtDPmcEuqOhrCdZIzWCyxOprQ1OD07TBPRIwz0hGRM2jwIrIzBkeLJ0lFuaJPA-"
-        "McjGMAkdzSozcf1d61HFK56ORfCerR_9Omgaw2EsRZv7qCkwZmBdYBbf0_7vr_"
-        "YdNiL5J7a77efZdso4Ac2k9RqmsbnDMNaPtt1nC5eMwJhdwbwzKS9NdqDXGhmuXBpVj3YcweWY2uiYYC0cpILiEcFD"
-        "-j0OGsDqM8QWC29cwyFYryjU16YGLesD7qluWzSBmbeqCHAg2F9oMKZO886hdHqtN3rqd6Oo8oDsd1F7yN00AJzICb"
-        "qKbFq8m6RzAgBxh9kNQgdwbzgkQIY-eDLPZsRf6kNLJvA-dMjuHHLu7VssrY-kRd_WX_CWnnhwP0yfQDB-"
-        "1nHHqvCjIUY_lWElnyWHtKW_7xQSDIoc8CJQ4P9xY0KPEEC-qv0kHGfvbXVEN1cqXIWdY-"
-        "vRLTQxb4Rw2YDK0yZvMJggT-"
-        "C68g6pFdTQzd5pSUVg45hDO8KIu0O90wvATvljWrfGfCryzkwWSWRKYRvUGXcBCgVipiEt-"
-        "CT7OzfeX4mZQwU56lH4_OT4DK-Sw-lw46pjxUHgKXyENnvm8cd8xf0o2CgrKX6ChJTkHExpNuOp-lHRul7V_"
-        "20MtkRVIz6Le0YtOHZK-wsFcc4UhO_r3c";
+    auto set_optional_header = [&headers](const char* environment_name, const char* header_name) {
+        if (const char* value = std::getenv(environment_name); value && *value) {
+            headers[header_name] = value;
+        }
+    };
+    set_optional_header("FALCONX_CONNECTION_UUID", "connection_uuid");
+    set_optional_header("FALCONX_CUSTOMER_ID", "customer_id");
+    set_optional_header("FALCONX_CLIENT_IP", "ip_address");
+    set_optional_header("FALCONX_AUTH_TOKEN", "auth_token");
 
     // Message content
     Json::Value message_content;
@@ -2088,8 +2125,12 @@ std::string ClusterClient::create_order_message(const std::string& base_token,
 
     // Other order details
     order_details["side"] = side;
-    order_details["order_type"] = "market";
+    const bool has_limit_price = std::isfinite(limit_price) && limit_price > 0.0;
+    order_details["order_type"] = has_limit_price ? "limit" : "market";
     order_details["quantity_value_str"] = std::to_string(quantity);
+    if (has_limit_price) {
+        order_details["limit_price"] = limit_price;
+    }
     order_details["client_order_id"] = client_order_id;
 
     message_content["order_details"] = order_details;

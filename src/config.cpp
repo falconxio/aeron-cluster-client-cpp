@@ -196,6 +196,10 @@ std::string ClusterClientConfig::get_local_ip_address() {
 }
 
 int ClusterClientConfig::find_available_port(int min_port, int max_port) {
+    if (min_port < 1 || max_port > 65535 || min_port > max_port) {
+        throw std::invalid_argument("UDP port range must be within 1-65535 and ordered");
+    }
+
     std::random_device rd;
     std::mt19937 gen(rd());
     std::uniform_int_distribution<> dist(min_port, max_port);
@@ -242,6 +246,10 @@ std::string ClusterClientConfig::resolve_egress_endpoint(const std::string& base
         std::string host = match[1].str();
         std::string port_str = match[2].str();
         int port = std::stoi(port_str);
+
+        if (port < 0 || port > 65535) {
+            throw std::invalid_argument("Channel endpoint port must be within 0-65535");
+        }
 
         if (port == 0) {
             int new_port = find_available_port();

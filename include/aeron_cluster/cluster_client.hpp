@@ -10,7 +10,12 @@
 #include <functional>
 #include <future>
 #include <chrono>
+#include <cstdint>
 #include <exception>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+
 #include "aeron_cluster/message_handler.hpp"
 #include "aeron_cluster/subscription.hpp"
 #include "aeron_cluster/protocol.hpp"
@@ -328,7 +333,7 @@ public:
         const std::string& side = "BUY",
         double quantity = 1.0,
         double limit_price = 3500.0,
-        const std::string& identifier = "ROHIT_AERON01_TX");
+        const std::string& identifier = "cpp_client");
 
     /**
      * @brief Create a sample market order for testing

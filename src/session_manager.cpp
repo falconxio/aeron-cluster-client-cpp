@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <iostream>
 #include <mutex>
 #include <random>
@@ -118,19 +119,7 @@ class SessionManager::Impl {
                                   << " with session ID: " << session_id_ << std::endl;
                     }
 
-                    // Start a keepalive thread that sends keepalive messages
-                    std::thread keepalive_thread_ = std::thread([this]() {
-                        while (is_connected()) {
-                            if (!send_keepalive()) {
-                                if (config_.enable_console_errors) {
-                                    std::cerr << config_.logging.log_prefix
-                                              << " Failed to send keepalive message" << std::endl;
-                                }
-                            }
-                            std::this_thread::sleep_for(config_.keepalive_interval);
-                        }
-                    });
-                    keepalive_thread_.detach();  // Detach to run independently
+                    start_keepalive_thread();
 
                     return result;
                 }
@@ -202,19 +191,7 @@ class SessionManager::Impl {
                                   << " with session ID: " << session_id_ << std::endl;
                     }
 
-                    // Start a keepalive thread that sends keepalive messages
-                    std::thread keepalive_thread_ = std::thread([this]() {
-                        while (is_connected()) {
-                            if (!send_keepalive()) {
-                                if (config_.enable_console_errors) {
-                                    std::cerr << config_.logging.log_prefix
-                                              << " Failed to send keepalive message" << std::endl;
-                                }
-                            }
-                            std::this_thread::sleep_for(config_.keepalive_interval);
-                        }
-                    });
-                    keepalive_thread_.detach();  // Detach to run independently
+                    start_keepalive_thread();
 
                     return result;
                 }
@@ -243,7 +220,9 @@ class SessionManager::Impl {
     }
 
     void disconnect() {
-        // CRITICAL FIX: Always try to send close request if we have session info
+        stop_keepalive_thread();
+
+        // Always try to send close request if we have session info
         // Even if connected_ is false, we might still have valid session_id and can notify server
         bool should_send_close = (session_id_ > 0 && leadership_term_id_ > 0);
         
@@ -584,6 +563,40 @@ class SessionManager::Impl {
     }
 
    private:
+    void start_keepalive_thread() {
+        stop_keepalive_thread();
+        {
+            std::lock_guard<std::mutex> lock(keepalive_mutex_);
+            keepalive_stop_ = false;
+        }
+
+        keepalive_thread_ = std::thread([this]() {
+            std::unique_lock<std::mutex> lock(keepalive_mutex_);
+            while (!keepalive_stop_ && connected_.load()) {
+                lock.unlock();
+                if (!send_keepalive() && config_.enable_console_errors) {
+                    std::cerr << config_.logging.log_prefix
+                              << " Failed to send keepalive message" << std::endl;
+                }
+                lock.lock();
+                keepalive_cv_.wait_for(lock, config_.keepalive_interval, [this]() {
+                    return keepalive_stop_ || !connected_.load();
+                });
+            }
+        });
+    }
+
+    void stop_keepalive_thread() {
+        {
+            std::lock_guard<std::mutex> lock(keepalive_mutex_);
+            keepalive_stop_ = true;
+        }
+        keepalive_cv_.notify_all();
+        if (keepalive_thread_.joinable()) {
+            keepalive_thread_.join();
+        }
+    }
+
     void clear_last_publication_error() {
         last_offer_error_code_.store(0);
         std::lock_guard<std::mutex> lock(last_offer_error_mutex_);
@@ -658,6 +671,7 @@ class SessionManager::Impl {
 
     void handle_connection_loss(const std::string& reason) {
         bool was_connected = connected_.exchange(false);
+        keepalive_cv_.notify_all();
         if (!was_connected) {
             return;
         }
@@ -736,7 +750,11 @@ class SessionManager::Impl {
     std::int32_t leader_member_id_;
     std::int64_t leadership_term_id_;
     std::atomic<bool> connected_;
-    std::atomic<int> redirected_to_member_id_;  // Track redirects (-1 means no redirect)
+    std::atomic<int> redirected_to_member_id_;
+    std::thread keepalive_thread_;
+    std::mutex keepalive_mutex_;
+    std::condition_variable keepalive_cv_;
+    bool keepalive_stop_ = false;
     std::mt19937 rng_;
     std::int64_t correlation_id_;
     SessionStats stats_;
@@ -1264,6 +1282,7 @@ class SessionManager::Impl {
         }
 
         connected_ = false;
+        keepalive_cv_.notify_all();
 
         if (connection_state_callback_) {
             connection_state_callback_(false);
@@ -1278,6 +1297,7 @@ class SessionManager::Impl {
         }
 
         connected_ = false;
+        keepalive_cv_.notify_all();
         session_id_ = -1;
 
         if (connection_state_callback_) {

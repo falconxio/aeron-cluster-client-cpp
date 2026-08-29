@@ -6,13 +6,15 @@
 #include <iomanip>
 #include <algorithm>
 #include <stdexcept>
+#include <cmath>
+#include <cctype>
 
 namespace aeron_cluster {
 
 // Order implementation
 Order::Order(const std::string& base, const std::string& quote,
              const std::string& side, double qty, const std::string& type)
-    : Order(base, quote, side, qty, type, "ROHIT_AERON01_TX") {}
+    : Order(base, quote, side, qty, type, "cpp_client") {}
 
 Order::Order(const std::string& base, const std::string& quote,
              const std::string& side, double qty, const std::string& type,
@@ -82,8 +84,8 @@ std::vector<std::string> Order::validate() const {
         errors.push_back("Side must be 'BUY' or 'SELL'");
     }
     
-    if (quantity <= 0.0) {
-        errors.push_back("Quantity must be positive");
+    if (!std::isfinite(quantity) || quantity <= 0.0) {
+        errors.push_back("Quantity must be a finite positive number");
     }
     
     if (!OrderUtils::is_valid_order_type(order_type)) {
@@ -91,21 +93,19 @@ std::vector<std::string> Order::validate() const {
     }
     
     // Order type specific validation
-    if (order_type == "LIMIT" && limit_price <= 0.0) {
-        errors.push_back("Limit price must be positive for LIMIT orders");
+    if ((order_type == "LIMIT" || order_type == "STOP_LIMIT") &&
+        (!std::isfinite(limit_price) || limit_price <= 0.0)) {
+        errors.push_back("Limit price must be a finite positive number");
     }
     
-    if (order_type == "STOP" && (!stop_price.has_value() || stop_price.value() <= 0.0)) {
-        errors.push_back("Stop price must be positive for STOP orders");
+    if (order_type == "STOP" &&
+        (!stop_price.has_value() || !std::isfinite(stop_price.value()) || stop_price.value() <= 0.0)) {
+        errors.push_back("Stop price must be a finite positive number for STOP orders");
     }
-    
-    if (order_type == "STOP_LIMIT") {
-        if (!stop_price.has_value() || stop_price.value() <= 0.0) {
-            errors.push_back("Stop price must be positive for STOP_LIMIT orders");
-        }
-        if (limit_price <= 0.0) {
-            errors.push_back("Limit price must be positive for STOP_LIMIT orders");
-        }
+
+    if (order_type == "STOP_LIMIT" &&
+        (!stop_price.has_value() || !std::isfinite(stop_price.value()) || stop_price.value() <= 0.0)) {
+        errors.push_back("Stop price must be a finite positive number for STOP_LIMIT orders");
     }
     
     if (!OrderUtils::is_valid_time_in_force(time_in_force)) {
@@ -130,16 +130,18 @@ std::string Order::to_json() const {
     // Nested message structure
     Json::Value nested_message;
     
-    // Headers
+    // Headers contain only caller-provided metadata and non-secret order context.
     Json::Value headers;
-    headers["origin"] = "fix";
-    headers["origin_name"] = "FIX_GATEWAY";
-    headers["origin_id"] = identifier.c_str();
-    headers["connection_uuid"] = "130032";
+    headers["origin"] = request_source;
+    headers["origin_name"] = request_channel;
+    if (!identifier.empty()) {
+        headers["origin_id"] = identifier;
+    }
     headers["customer_id"] = std::to_string(customer_id);
-    headers["ip_address"] = "10.37.62.251";
-    headers["create_ts"] = std::to_string(timestamp / 1000000); // Convert to milliseconds
-    headers["auth_token"] = "Bearer xxx";
+    headers["create_ts"] = std::to_string(timestamp / 1000000);
+    for (const auto& [key, value] : this->headers) {
+        headers[key] = value;
+    }
     
     // Message content
     Json::Value message_content;
@@ -162,9 +164,19 @@ std::string Order::to_json() const {
     
     // Other order details
     order_details["side"] = side;
-    order_details["order_type"] = "market";
+    std::string serialized_order_type = order_type;
+    std::transform(serialized_order_type.begin(), serialized_order_type.end(),
+                   serialized_order_type.begin(),
+                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    order_details["order_type"] = serialized_order_type;
     order_details["quantity_value_str"] = std::to_string(quantity);
     order_details["client_order_id"] = client_order_uuid;
+    if (limit_price > 0.0 && std::isfinite(limit_price)) {
+        order_details["limit_price"] = limit_price;
+    }
+    if (stop_price.has_value() && std::isfinite(stop_price.value()) && stop_price.value() > 0.0) {
+        order_details["stop_price"] = stop_price.value();
+    }
     
     message_content["order_details"] = order_details;
     
@@ -295,13 +307,21 @@ std::vector<std::string> Portfolio::get_tokens() const {
 }
 
 bool Portfolio::can_place_order(const Order& order) const {
+    if (!order.is_valid()) {
+        return false;
+    }
+
     if (order.is_buy()) {
-        // For buy orders, need quote token balance
+        // A market buy cannot be approved without a current price estimate.
+        if (order.is_market()) {
+            return false;
+        }
+
         const Balance* balance = get_balance(order.quote_token);
         if (!balance) return false;
-        
+
         double required = order.calculate_notional_value();
-        return balance->is_sufficient(required);
+        return std::isfinite(required) && balance->is_sufficient(required);
     } else {
         // For sell orders, need base token balance
         const Balance* balance = get_balance(order.base_token);

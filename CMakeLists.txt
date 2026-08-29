@@ -17,8 +17,14 @@ option(BUILD_TOOLS "Build utility tools" ON)
 option(ENABLE_WARNINGS "Enable compiler warnings" ON)
 option(ENABLE_WERROR "Treat warnings as errors" OFF)
 
-# Set Aeron root directory (separate from our client code)
-set(AERON_ROOT /home/ubuntu/aeron)
+# Set the Aeron root directory through CMake or the AERON_ROOT environment variable.
+set(AERON_ROOT "" CACHE PATH "Aeron source or installation root")
+if(NOT AERON_ROOT AND DEFINED ENV{AERON_ROOT})
+    set(AERON_ROOT "$ENV{AERON_ROOT}")
+endif()
+if(NOT AERON_ROOT)
+    set(AERON_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../aeron")
+endif()
 
 # Find required packages
 find_package(Threads REQUIRED)  # <-- THIS WAS MISSING!
@@ -129,8 +135,8 @@ set_target_properties(aeron PROPERTIES
 
 # Create main library
 add_library(aeron-cluster-cpp STATIC
-    src/cluster_client.cpp
-    src/cluster_client_offer.cpp
+        src/cluster_client.cpp
+
     src/sbe_encoder.cpp
     src/session_manager.cpp
     src/message_handler.cpp
