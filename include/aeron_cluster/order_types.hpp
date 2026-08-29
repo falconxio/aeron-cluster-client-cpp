@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <memory>
 #include <cstdint>
+#include <cmath>
 
 namespace aeron_cluster {
 
@@ -230,7 +231,8 @@ struct Balance {
      * @brief Check if balance is sufficient for order
      */
     bool is_sufficient(double required_amount) const {
-        return available >= required_amount;
+        return std::isfinite(available) && std::isfinite(required_amount) &&
+               available >= 0.0 && required_amount >= 0.0 && available >= required_amount;
     }
 };
 

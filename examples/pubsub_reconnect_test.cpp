@@ -358,7 +358,7 @@ void printUsage() {
     std::cout << "\nThis test suite includes two test modes:" << std::endl;
     std::cout << "\n1. RECONNECT TEST (default):" << std::endl;
     std::cout << "   - Publisher sends messages to order_notification_topic" << std::endl;
-    std::cout << "   - Subscriber receives messages with messageIdentifier ROHIT_AERON01_TX" << std::endl;
+    std::cout << "   - Subscriber receives messages using the configured message identifier" << std::endl;
     std::cout << "   - Subscriber disconnects while publisher continues" << std::endl;
     std::cout << "   - Subscriber reconnects and receives all messages" << std::endl;
     std::cout << "   - Verifies total published == total received" << std::endl;

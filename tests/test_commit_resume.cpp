@@ -1,5 +1,7 @@
-#include "aeron_cluster/cluster_client.hpp"
 #include <gtest/gtest.h>
+
+#include <aeron_cluster/cluster_client.hpp>
+
 #include <thread>
 #include <chrono>
 
@@ -137,7 +139,7 @@ TEST_F(CommitResumeTest, DISABLED_TestResumeFromCommit) {
     std::string topic = "test_topic";
     
     // Commit a message first
-    client_->commit_message(topic, "resume_msg", 3000, 3);
+    client_->commit_message(topic, "sub_123", "resume_msg", 3000, 3);
     
     // Resume from last commit
     EXPECT_TRUE(client_->resume_from_last_commit(topic, "sub_123"));
@@ -153,9 +155,4 @@ TEST_F(CommitResumeTest, DISABLED_TestResumeWithoutCommit) {
     
     // Resume without previous commit should fallback to LATEST
     EXPECT_TRUE(client_->resume_from_last_commit(topic, "sub_123"));
-}
-
-int main(int argc, char** argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
 }
